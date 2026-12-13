@@ -42,19 +42,20 @@ def _is_h3(model):
     return isinstance(getattr(model.model, "diffusion_model", None), MiniMaxH3Model)
 
 
-def _payload_wrapper(executor, x, timestep, context, transformer_options, *args, **kwargs):
-    transformer_options[CONTEXT_KEY] = {
-        "payload": kwargs.get("minimax_payload") or {},
-        "model": executor.class_obj,
-    }
-    try:
-        return executor(x, timestep, context, transformer_options, *args, **kwargs)
-    finally:
-        state = transformer_options.pop(CONTEXT_KEY, None)
-        if state is not None:
-            with _outside_allocation_graph():
-                state.clear()
-                del state
+def _computes_own_attention(attn):
+    forward = vars(attn).get("forward")
+    return forward is not None and not getattr(forward, "_uses_optimized_attention", False)
+
+
+def _stock_attention(attn):
+    forward = type(attn).forward
+
+    def run(h, rope_freqs=None, transformer_options={}):
+        if isinstance(h, list):
+            h = h.pop()
+        return forward(attn, h, rope_freqs=rope_freqs, transformer_options=transformer_options)
+
+    return run
 
 
 class AnchorAttention:
@@ -70,9 +71,71 @@ class AnchorAttention:
             self._reported.add(key)
             log.warning(message, *fmt)
 
+    def wrapper(self, executor, x, timestep, context, transformer_options, *args, **kwargs):
+        model = executor.class_obj
+        state = {"payload": kwargs.get("minimax_payload") or {}, "model": model}
+        saved = {key: transformer_options[key] for key in ("optimized_attention_override", "patches_replace") if key in transformer_options}
+        override = transformer_options.get("optimized_attention_override")
+        if override is not self:
+            if override is not None and getattr(override, "previous", None) is not self:
+                state["previous"] = override
+                self._report(("override",), "RAMP: a node after Apply RAMP replaced the attention patch; RAMP runs in front of it.")
+            transformer_options["optimized_attention_override"] = self
+        blocks = getattr(model, "blocks", None)
+        if blocks is not None:
+            replace = dict(transformer_options.get("patches_replace") or {})
+            dit = dict(replace.get("dit") or {})
+            for index, block in enumerate(blocks):
+                dit[("double_block", index)] = self._block_patch(block, dit.get(("double_block", index)))
+            replace["dit"] = dit
+            transformer_options["patches_replace"] = replace
+        transformer_options[CONTEXT_KEY] = state
+        try:
+            return executor(x, timestep, context, transformer_options, *args, **kwargs)
+        finally:
+            for key in ("optimized_attention_override", "patches_replace"):
+                if key in saved:
+                    transformer_options[key] = saved[key]
+                else:
+                    transformer_options.pop(key, None)
+            state = transformer_options.pop(CONTEXT_KEY, None)
+            if state is not None:
+                with _outside_allocation_graph():
+                    state.clear()
+                    del state
+
+    def _block_patch(self, block, previous):
+        def patch(args, extra):
+            options = args.get("transformer_options") or {}
+            layout = args.get("layout") or options.get("minimax_h3_layout")
+            if layout is None or self._plan(options, layout.seq_len, args["img"].device) is None:
+                return previous(args, extra) if previous is not None else extra["original_block"](args)
+            attention = None
+            if _computes_own_attention(block.attn):
+                attention = _stock_attention(block.attn)
+                self._report(("own attention",), "RAMP: an attention patch computes attention itself; anchored steps run the model's own attention.")
+            original = extra["original_block"]
+
+            def run(inner):
+                if inner.get("attention") is not None:
+                    self._report(("block attention",), "RAMP: a block patch brings its own attention; anchored steps run the model's own attention.")
+                return original({**inner, "attention": attention})
+
+            return previous(args, {**extra, "original_block": run}) if previous is not None else run(args)
+
+        return patch
+
+    def _previous(self, kwargs):
+        context = (kwargs.get("transformer_options") or {}).get(CONTEXT_KEY)
+        if context is not None and "previous" in context:
+            return context["previous"]
+        return self.previous
+
     def _plan(self, transformer_options, seq_len, device):
         context = transformer_options.get(CONTEXT_KEY)
         layout = transformer_options.get("minimax_h3_layout")
+        if context is not None and layout is None:
+            self._report(("no layout",), "RAMP: this ComfyUI does not share H3's sequence layout with attention patches; update to v0.35.0 or newer. Anchors skipped.")
         if context is None or layout is None or layout.seq_len != seq_len:
             return None
         cache = context.setdefault("plans", {})
@@ -117,11 +180,12 @@ class AnchorAttention:
         return getattr(preferred, "function", None)
 
     def _passthrough(self, args, kwargs):
-        if self.previous is not None:
-            if hasattr(self.previous, "container_function"):
-                return self.previous.container_function(*args, **kwargs)
+        previous = self._previous(kwargs)
+        if previous is not None:
+            if hasattr(previous, "container_function"):
+                return previous.container_function(*args, **kwargs)
             tensors = tuple(c.take() for c in args[:3]) + tuple(args[3:])
-            return self.previous(comfy_attention.optimized_attention, *tensors, **kwargs)
+            return previous(comfy_attention.optimized_attention, *tensors, **kwargs)
         preferred = self._preferred(kwargs.get("transformer_options") or {})
         if preferred is not None:
             return preferred(*args, **kwargs)
@@ -151,8 +215,9 @@ class AnchorAttention:
     def __call__(self, func, *args, **kwargs):
         plan = self._active_plan(args[0], kwargs)
         if plan is None:
-            if self.previous is not None:
-                return self.previous(func, *args, **kwargs)
+            previous = self._previous(kwargs)
+            if previous is not None:
+                return previous(func, *args, **kwargs)
             return func(*args, **kwargs)
         return self._biased(args[0], args[1], args[2], plan, func)
 
@@ -232,10 +297,11 @@ class WASApplyRamp:
         if isinstance(previous, AnchorAttention):
             specs = previous.anchors + specs
             previous = previous.previous
-        transformer_options["optimized_attention_override"] = AnchorAttention(specs, previous, scale, full_at)
+        attention = AnchorAttention(specs, previous, scale, full_at)
+        transformer_options["optimized_attention_override"] = attention
         patched.model_options["transformer_options"] = transformer_options
         patched.remove_wrappers_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, WRAPPER_KEY)
-        patched.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, WRAPPER_KEY, _payload_wrapper)
+        patched.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, WRAPPER_KEY, attention.wrapper)
         return (patched,)
 
 

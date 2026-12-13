@@ -39,6 +39,8 @@ A step on which every reference has `strength`, `outside_strength` and `binding`
 
 sol and spark choose which keys count from the keys they are given, so calls over key subsets do not combine; RAMP steps under them run exact attention. A path that fails once is dropped for the session and the next one runs.
 
+Nodes that patch attention themselves, such as [ComfyUI-UtilsCollection](https://github.com/silveroxides/ComfyUI-UtilsCollection)'s Unified Attention Patcher (Spark-Attn, Radial, SLA, Sol, Flash, Sage) or KJNodes' MiniMax H3 Low VRAM Attention, work before or after Apply RAMP. On anchored steps a block or attention patch that computes attention itself steps aside for the model's own attention, and RAMP logs it once. Steps where every reference is at `1.0` keep the patch.
+
 ## 3. Results
 
 MiniMax H3 hybrid ref2va, 8-step turbo LoRA, euler, seed 42, 896×512, 73 frames, comfy-kitchen int8 attention with RAMP steps through Sage. Prompts name the subject by its reference tag and describe no appearance. Four frames per row, from the start of the clip to its end.
@@ -124,6 +126,8 @@ flowchart LR
 - Qwen3-VL encodes causally, so prompt tokens after a reference already carry some of it. Cutting the link removes nearly all of a reference, but not that part.
 - `full_at` is one value per model. A second Apply RAMP merges its references into the first, and its `scale` and `full_at` then apply to all of them, so a picture and a video reference cannot yet use different values.
 - If every path fails, RAMP falls back to a widened-head form that supports `multiplier` only.
+- Under a sparse attention patch, anchored steps run dense attention, so they lose that patch's speed-up.
+- Needs ComfyUI v0.35.0 or newer, the first to share H3's sequence layout with attention patches. Older versions run H3 with the anchors skipped, and RAMP logs it once.
 - Tested on core `MiniMax H3 Reference To Video`. Other packs work if they attach references in core's order; otherwise the vision tokens cannot be located, the node logs it once, and only the latent rows are scaled.
 
 ## Install
