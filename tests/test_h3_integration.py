@@ -1,0 +1,134 @@
+import importlib
+import os
+import pathlib
+import sys
+import unittest
+
+import torch
+import torch.nn.functional as F
+
+COMFYUI_PATH = os.environ.get("COMFYUI_PATH")
+REPO = pathlib.Path(__file__).resolve().parents[1]
+
+if COMFYUI_PATH:
+    sys.path.insert(0, COMFYUI_PATH)
+    sys.path.insert(0, str(REPO.parent))
+    import comfy.model_patcher
+    import comfy.ops
+    import comfy.patcher_extension
+    from comfy.ldm.minimax.model import MiniMaxH3Model
+    package = importlib.import_module(REPO.name)
+    nodes = importlib.import_module(REPO.name + ".nodes")
+
+
+def tiny_model():
+    torch.manual_seed(0)
+    model = MiniMaxH3Model(hidden_size=64, num_layers=2, token_refiner_num_layers=1, num_attention_heads=4,
+                           attention_head_dim=16, ffn_hidden_size=96, text_dim=64, timestep_input_dim=32,
+                           time_embed_hidden_size=64, time_embed_dim=32, rope_inv_freq_len=2,
+                           dtype=torch.float32, device="cpu", operations=comfy.ops.disable_weight_init)
+    for name, p in model.named_parameters():
+        if p.dim() == 1 and "norm" in name:
+            p.data.fill_(1.0)
+        else:
+            p.data.normal_(0.0, 0.08)
+    model.rope.inv_freq.copy_(torch.tensor([1.0, 0.1]))
+    return model.eval().requires_grad_(False)
+
+
+def inputs():
+    g = torch.Generator().manual_seed(1)
+    tags = torch.tensor([1, 1, 0, 0, 0, 1, 1, 0, 0, 1, 1, 1])
+    refs = [{"kind": "image", "latent_h": 4, "latent_w": 4},
+            {"kind": "video", "latent_t": 2, "latent_h": 4, "latent_w": 4, "ref_audio_t": 0}]
+    payload = {"refs": refs, "text_token_tags": tags, "seed": 0, "audio_scale": 1.0,
+               "cond_video_latents": [torch.randn(1, 24, 1, 4, 4, generator=g), torch.randn(1, 24, 2, 4, 4, generator=g)]}
+    x = [torch.randn(1, 24, 2, 4, 4, generator=g), torch.randn(1, 32, 2, 3, generator=g)]
+    context = torch.randn(1, tags.numel(), 64, generator=g)
+    return x, context, payload
+
+
+def spec(**overrides):
+    base = {"reference": "Picture", "index": 1, "strength": 1.0, "late_strength": 1.0, "binding": 1.0,
+            "body": "both", "clip_start": 0.0, "clip_end": 1.0, "outside_strength": 1.0, "mask": None}
+    base.update(overrides)
+    return base
+
+
+@unittest.skipUnless(COMFYUI_PATH, "set COMFYUI_PATH to a ComfyUI checkout with MiniMax H3")
+class H3Forward(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.model = tiny_model()
+        holder = torch.nn.Module()
+        holder.diffusion_model = cls.model
+        cls.patcher = comfy.model_patcher.ModelPatcher(holder, torch.device("cpu"), torch.device("cpu"))
+
+    def run_model(self, anchors=None, branches="both", override=None, cond_or_uncond=(0,), scale="share"):
+        x, context, payload = inputs()
+        transformer_options = {"cond_or_uncond": list(cond_or_uncond)}
+        if anchors is not None:
+            patched = nodes.WASApplyRamp().apply(self.patcher, anchors, branches, scale)[0]
+            transformer_options.update(patched.model_options["transformer_options"])
+            transformer_options["wrappers"] = patched.wrappers
+            if override is not None:
+                current = transformer_options["optimized_attention_override"]
+                transformer_options["optimized_attention_override"] = override(
+                    current.anchors, scale=current.scale, full_at=current.full_at)
+        with torch.inference_mode():
+            return self.model(x, torch.tensor([500.0]), context, transformer_options=transformer_options,
+                              minimax_payload=payload)
+
+    def assertSame(self, a, b):
+        self.assertTrue(all(torch.equal(p, q) for p, q in zip(a, b)))
+
+    def assertClose(self, a, b, atol=1e-5):
+        self.assertTrue(all(torch.allclose(p, q, atol=atol) for p, q in zip(a, b)))
+
+    def assertDiffers(self, a, b):
+        self.assertTrue(any((p - q).abs().max() > 1e-4 for p, q in zip(a, b)))
+
+    def test_neutral_anchors_are_bit_identical_to_stock(self):
+        self.assertSame(self.run_model(), self.run_model([spec()]))
+
+    def test_active_anchors_match_dense_bias_reference(self):
+        class Dense(nodes.AnchorAttention):
+            def container_function(self, *args, **kwargs):
+                q = args[0].peek()
+                bias = self._plan(kwargs["transformer_options"], q.shape[-2], q.device)
+                if bias is None:
+                    return self._passthrough(args, kwargs)
+                q, k, v = (c.take() for c in args[:3])
+                out = F.scaled_dot_product_attention(q, k, v, attn_mask=(bias["qx"] @ bias["kx"].T).to(q.dtype))
+                return out.transpose(1, 2).reshape(q.shape[0], q.shape[2], -1)
+
+        anchors = [spec(reference="Video", strength=2.5, binding=0.4), spec(strength=0.3, body="latent")]
+        self.assertClose(self.run_model(anchors, scale="multiplier"), self.run_model(anchors, override=Dense))
+
+    def test_share_scale_differs_from_multiplier_below_one(self):
+        anchors = [spec(strength=0.3)]
+        self.assertDiffers(self.run_model(anchors), self.run_model(anchors, scale="multiplier"))
+        boosted = [spec(strength=2.5)]
+        self.assertClose(self.run_model(boosted), self.run_model(boosted, scale="multiplier"))
+
+    def test_strength_changes_the_prediction(self):
+        self.assertDiffers(self.run_model(), self.run_model([spec(strength=0.0)]))
+        self.assertDiffers(self.run_model(), self.run_model([spec(reference="Video", binding=3.0)]))
+
+    def test_positive_only_leaves_negative_branch_stock(self):
+        negative = self.run_model([spec(strength=3.0)], branches="positive", cond_or_uncond=(1,))
+        self.assertSame(self.run_model(cond_or_uncond=(1,)), negative)
+
+    def test_unattached_reference_is_skipped(self):
+        self.assertSame(self.run_model(), self.run_model([spec(index=4, strength=3.0)]))
+
+    def test_rejects_other_models(self):
+        holder = torch.nn.Module()
+        holder.diffusion_model = torch.nn.Linear(2, 2)
+        other = comfy.model_patcher.ModelPatcher(holder, torch.device("cpu"), torch.device("cpu"))
+        with self.assertRaises(ValueError):
+            nodes.WASApplyRamp().apply(other, [spec()], "both")
+
+
+if __name__ == "__main__":
+    unittest.main()

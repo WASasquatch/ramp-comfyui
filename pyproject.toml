@@ -1,0 +1,29 @@
+[project]
+name = "ramp-comfyui"
+version = "0.1.0"
+description = "RAMP: Reference Attention Mass Partitioning. Per-reference strength for MiniMax H3: set how much of the video's and the prompt's attention each picture, video or audio reference receives, from absent at 0 to stock at 1."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [{ name = "Jordan Thompson (WASasquatch)" }]
+keywords = ["comfyui", "comfyui-nodes", "minimax", "h3", "reference", "attention", "video-generation"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+    "Topic :: Multimedia :: Video",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/WASasquatch/ramp-comfyui"
+Repository = "https://github.com/WASasquatch/ramp-comfyui"
+Documentation = "https://github.com/WASasquatch/ramp-comfyui#readme"
+Issues = "https://github.com/WASasquatch/ramp-comfyui/issues"
+
+[tool.comfy]
+PublisherId = "was"
+DisplayName = "RAMP: Reference Attention Mass Partitioning"
