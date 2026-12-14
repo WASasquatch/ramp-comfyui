@@ -41,7 +41,7 @@ sol and spark choose which keys count from the keys they are given, so calls ove
 
 Nodes that patch attention themselves work before or after Apply RAMP:
 
-- **Attention patches** that replace ComfyUI's attention function, such as [ComfyUI-UtilsCollection](https://github.com/silveroxides/ComfyUI-UtilsCollection)'s Unified Attention Patcher (Spark-Attn, SLA, Sol, Flash, Sage) or KJNodes' MiniMax H3 Low VRAM Attention: anchored steps run through the patch, corrected as above.
+- **Attention patches** that replace ComfyUI's attention function, such as [ComfyUI-UtilsCollection](https://github.com/silveroxides/ComfyUI-UtilsCollection)'s Unified Attention Patcher (Spark-Attn, SLA, Sol, Flash, Sage) or KJNodes' MiniMax H3 Low VRAM Attention: anchored steps of 12,288 tokens or more run RAMP's Spark-Attn as under block patches, and shorter ones run RAMP's own exact attention. A sparse patch that does not hold the references exact reads them loosely, which weakens every strength. Without comfy-kitchen's Spark-Attn, the long steps run through the patch, corrected as above.
 - **Block patches** that bring their own attention, such as the WAS Node Suite's H3 Sparse Attention: anchored steps run Spark-Attn through comfy-kitchen, with the conditioning rows exact and 20% of the other key blocks exact. Where every target row carries the same strength, the anchors go in as a per-key bias on the exact blocks, one Spark call per attention. Without comfy-kitchen's Spark-Attn, these steps run the model's own attention.
 - **Attention forward patches** that compute attention without ComfyUI's attention function, such as UtilsCollection's Radial, or its Sage with H3 memory optimizations: anchored steps run the model's own attention.
 
@@ -132,7 +132,7 @@ flowchart LR
 - Qwen3-VL encodes causally, so prompt tokens after a reference already carry some of it. Cutting the link removes nearly all of a reference, but not that part.
 - `full_at` is one value per model. A second Apply RAMP merges its references into the first, and its `scale` and `full_at` then apply to all of them, so a picture and a video reference cannot yet use different values.
 - If every path fails, RAMP falls back to a widened-head form that supports `multiplier` only.
-- Under an attention patch, an anchored step costs two of the patch's calls plus one short call per reference. Under a block patch, anchored steps run RAMP's Spark-Attn at its own settings, not the patch's.
+- Under an attention patch or a block patch, anchored steps run RAMP's Spark-Attn at its own settings, not the patch's. Without comfy-kitchen's Spark-Attn, an attention patch runs its own kernel on long anchored steps, at two of its calls plus one short call per reference, and a sparse one weakens the references.
 - Needs ComfyUI v0.35.0 or newer, the first to share H3's sequence layout with attention patches. Older versions run H3 with the anchors skipped, and RAMP logs it once.
 - Tested on core `MiniMax H3 Reference To Video`. Other packs work if they attach references in core's order; otherwise the vision tokens cannot be located, the node logs it once, and only the latent rows are scaled.
 

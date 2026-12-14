@@ -10,6 +10,7 @@ from .anchors import (
     REFERENCE_KINDS,
     SCALES,
     SPARK_KEEP,
+    SPARK_MIN_TOKENS,
     AnchorLayoutError,
     backend_id,
     backend_kind,
@@ -207,17 +208,18 @@ class AnchorAttention:
             return None
         return self._plan(kwargs.get("transformer_options") or {}, q.shape[-2], q.device)
 
-    def _patch(self, native, kwargs, device):
+    def _patch(self, native, kwargs, q):
         previous = self._previous(kwargs)
-        options = kwargs.get("transformer_options")
-        if previous is None:
-            layout = (options or {}).get("minimax_h3_layout")
-            if (options or {}).get(SPARSE_KEY) and layout is not None and spark_available(device):
-                return spark_attention(conditioning_rows(layout.segments))
+        options = kwargs.get("transformer_options") or {}
+        layout = options.get("minimax_h3_layout")
+        long = q.shape[2] >= SPARK_MIN_TOKENS
+        if layout is not None and (options.get(SPARSE_KEY) or (previous is not None and long)) and spark_available(q.device, q.shape[-1]):
+            return spark_attention(conditioning_rows(layout.segments))
+        if previous is None or not long:
             return None
 
         def call(q, k, v, scale):
-            extra = {"skip_reshape": True, "skip_output_reshape": True, "transformer_options": options, "scale": scale}
+            extra = {"skip_reshape": True, "skip_output_reshape": True, "transformer_options": options, "scale": scale, "_inside_attn_wrapper": True}
             if hasattr(previous, "container_function"):
                 container = comfy_attention.AttentionTensorContainer
                 return previous.container_function(container(q), container(k), container(v), q.shape[1], **extra)
@@ -226,7 +228,7 @@ class AnchorAttention:
         return call
 
     def _biased(self, q, k, v, plan, native, kwargs):
-        patch = self._patch(native, kwargs, q.device)
+        patch = self._patch(native, kwargs, q)
         out = biased_attention(q, k, v, plan, native=native, kind=backend_kind(native), patch=patch)
         through = plan.get("path")
         if through in ("patch", "key bias"):
@@ -262,16 +264,16 @@ class WASRampReference:
             "required": {
                 "reference": (list(REFERENCE_KINDS), {"tooltip": "The tag the References node gives it: <Picture i>, <Video k> or <Audio j>."}),
                 "index": ("INT", {"default": 1, "min": 1, "max": 16}),
-                "strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 8.0, "step": 0.01,
+                "strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 16.0, "step": 0.01,
                                        "tooltip": "How much the generated video attends to this reference. 2.0 counts its tokens twice, 0.0 hides it."}),
-                "late_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 8.0, "step": 0.01,
+                "late_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 16.0, "step": 0.01,
                                             "tooltip": "Strength on the last step, blended linearly from strength over sampling."}),
                 "binding": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 8.0, "step": 0.01,
                                       "tooltip": "How much the prompt's words attend to this reference, relative to strength. 1 follows strength, 0 cuts the prompt's link to it."}),
                 "body": (list(BODIES), {"tooltip": "latent: the VAE-encoded reference rows. vision: the reference as the text encoder saw it."}),
                 "clip_start": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.01}),
                 "clip_end": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01}),
-                "outside_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 8.0, "step": 0.01,
+                "outside_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 16.0, "step": 0.01,
                                                "tooltip": "Strength outside the clip window and the mask."}),
             },
             "optional": {

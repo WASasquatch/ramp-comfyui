@@ -161,7 +161,7 @@ class H3Forward(unittest.TestCase):
 
         anchors = [spec(strength=0.3)]
         expected = self.run_model(anchors)
-        with unittest.mock.patch.object(nodes, "spark_available", lambda device: True), \
+        with unittest.mock.patch.object(nodes, "spark_available", lambda device, head_dim=128: True), \
                 unittest.mock.patch.object(nodes, "spark_attention", spark):
             self.assertClose(expected, self.run_model(anchors, blocks_replace=self.spark_like_blocks()))
             self.assertTrue(prefixes)
@@ -170,6 +170,35 @@ class H3Forward(unittest.TestCase):
             self.assertSame(self.run_model(blocks_replace=self.spark_like_blocks()),
                             self.run_model([spec()], blocks_replace=self.spark_like_blocks()))
             self.assertFalse(prefixes)
+
+    def test_attention_patch_steps_run_spark_on_long_sequences(self):
+        prefixes, calls = [], []
+
+        def spark(prefix):
+            prefixes.append(prefix)
+
+            def stock(q, k, v, scale):
+                return F.scaled_dot_product_attention(q, k, v, scale=scale)
+
+            stock.label = "fake spark"
+            return stock
+
+        def later(func, *args, **kwargs):
+            calls.append(1)
+            return func(*args, **kwargs)
+
+        anchors = [spec(strength=0.3)]
+        expected = self.run_model(anchors)
+        self.assertClose(expected, self.run_model(anchors, later=later))
+        self.assertFalse(calls)
+        with unittest.mock.patch.object(nodes, "SPARK_MIN_TOKENS", 1):
+            with unittest.mock.patch.object(nodes, "spark_available", lambda device, head_dim=128: True),                     unittest.mock.patch.object(nodes, "spark_attention", spark):
+                self.assertClose(expected, self.run_model(anchors, later=later))
+                self.assertTrue(prefixes)
+                self.assertFalse(calls)
+            with unittest.mock.patch.object(nodes, "spark_available", lambda device, head_dim=128: False):
+                self.assertClose(expected, self.run_model(anchors, later=later))
+                self.assertTrue(calls)
 
     def patch_forwards(self, forward):
         for block in self.model.blocks:
