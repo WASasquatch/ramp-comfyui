@@ -9,18 +9,24 @@ from .anchors import (
     BRANCHES,
     REFERENCE_KINDS,
     SCALES,
+    SPARK_KEEP,
     AnchorLayoutError,
     backend_id,
     backend_kind,
     biased_attention,
     build_bias,
+    conditioning_rows,
     prepare,
     reference_groups,
     sampling_progress,
+    spark_attention,
+    spark_available,
+    spark_key_bias,
 )
 
 CONTEXT_KEY = "was_ramp"
 WRAPPER_KEY = "was_ramp"
+SPARSE_KEY = "was_ramp_sparse_block"
 RAMP_TYPE = "RAMP_REFERENCES"
 
 log = logging.getLogger("was_ramp")
@@ -118,7 +124,11 @@ class AnchorAttention:
 
             def run(inner):
                 if inner.get("attention") is not None:
-                    self._report(("block attention",), "RAMP: a block patch brings its own attention; anchored steps run the model's own attention.")
+                    inner = {**inner, "transformer_options": {**(inner.get("transformer_options") or {}), SPARSE_KEY: True}}
+                    if spark_available(args["img"].device):
+                        self._report(("block attention",), "RAMP: a block patch brings its own attention; anchored steps run Spark-Attn through comfy-kitchen, %d%% of key blocks exact.", round(SPARK_KEEP * 100))
+                    else:
+                        self._report(("block attention",), "RAMP: a block patch brings its own attention; anchored steps run the model's own attention.")
                 return original({**inner, "attention": attention})
 
             return previous(args, {**extra, "original_block": run}) if previous is not None else run(args)
@@ -165,6 +175,7 @@ class AnchorAttention:
         if bias is not None:
             with _outside_allocation_graph():
                 plan = prepare(bias[0], bias[1], device, share=self.scale == "share")
+                spark_key_bias(plan, conditioning_rows(layout.segments))
         cache[key] = plan
         return plan
 
@@ -196,12 +207,34 @@ class AnchorAttention:
             return None
         return self._plan(kwargs.get("transformer_options") or {}, q.shape[-2], q.device)
 
-    def _biased(self, q, k, v, plan, native):
-        out = biased_attention(q, k, v, plan, native=native, kind=backend_kind(native))
-        report = ("path", plan.get("path"), backend_id(native))
+    def _patch(self, native, kwargs, device):
+        previous = self._previous(kwargs)
+        options = kwargs.get("transformer_options")
+        if previous is None:
+            layout = (options or {}).get("minimax_h3_layout")
+            if (options or {}).get(SPARSE_KEY) and layout is not None and spark_available(device):
+                return spark_attention(conditioning_rows(layout.segments))
+            return None
+
+        def call(q, k, v, scale):
+            extra = {"skip_reshape": True, "skip_output_reshape": True, "transformer_options": options, "scale": scale}
+            if hasattr(previous, "container_function"):
+                container = comfy_attention.AttentionTensorContainer
+                return previous.container_function(container(q), container(k), container(v), q.shape[1], **extra)
+            return previous(native, q, k, v, q.shape[1], **extra)
+
+        return call
+
+    def _biased(self, q, k, v, plan, native, kwargs):
+        patch = self._patch(native, kwargs, q.device)
+        out = biased_attention(q, k, v, plan, native=native, kind=backend_kind(native), patch=patch)
+        through = plan.get("path")
+        if through in ("patch", "key bias"):
+            through = getattr(patch, "label", "the attention patch's own kernel") + (", anchors as a key bias" if through == "key bias" else "")
+        report = ("path", through, backend_id(native))
         if report not in self._reported:
             self._reported.add(report)
-            log.info("RAMP: attention through %s, ComfyUI's attention %s.", report[1], report[2])
+            log.info("RAMP: attention through %s, ComfyUI's attention %s.", through, report[2])
         return out
 
     def container_function(self, *args, **kwargs):
@@ -210,7 +243,7 @@ class AnchorAttention:
             return self._passthrough(args, kwargs)
         q, k, v = (c.take() for c in args[:3])
         native = self._preferred(kwargs.get("transformer_options") or {}) or comfy_attention.optimized_attention
-        return self._biased(q, k, v, plan, native)
+        return self._biased(q, k, v, plan, native, kwargs)
 
     def __call__(self, func, *args, **kwargs):
         plan = self._active_plan(args[0], kwargs)
@@ -219,7 +252,7 @@ class AnchorAttention:
             if previous is not None:
                 return previous(func, *args, **kwargs)
             return func(*args, **kwargs)
-        return self._biased(args[0], args[1], args[2], plan, func)
+        return self._biased(args[0], args[1], args[2], plan, func, kwargs)
 
 
 class WASRampReference:

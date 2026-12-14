@@ -1,8 +1,12 @@
+import functools
 import importlib.util
+import logging
 import math
 
 import torch
 import torch.nn.functional as F
+
+log = logging.getLogger("was_ramp")
 
 FRAME_PER_TOKEN = (1, 4, 4, 4, 4)
 QWEN_FRAME_STRIDE = 12
@@ -12,6 +16,11 @@ BODIES = ("both", "latent", "vision")
 BRANCHES = ("both", "positive")
 SCALES = ("share", "multiplier")
 CHUNK_BYTES = 512 * 1024 * 1024
+INT32_SPAN = 2 ** 31 - 1
+PATCH_CHUNK_BYTES = 4 * CHUNK_BYTES
+SPARK_KEEP = 0.2
+SPARK_BLOCK = 64
+TARGET_KINDS = ("audio", "video")
 
 
 class AnchorLayoutError(ValueError):
@@ -275,10 +284,14 @@ def _sage_installed():
     return importlib.util.find_spec("sageattention") is not None
 
 
-def attention_paths(q, native, kind):
+def attention_paths(q, native, kind, patched=False):
     """The paths to try in order for this backend, fastest first; the widened form is the last resort."""
     low = q.is_cuda and q.dtype in (torch.float16, torch.bfloat16)
     paths = []
+    if patched:
+        paths.append("patch")
+    if kind == "approximate" and native is not None and "corrected " + backend_id(native) not in _disabled:
+        paths.append("corrected")
     if kind in ("int8", "approximate") and low and _sage_installed():
         paths.append("sage")
     if kind == "int8" and native is not None and "native " + backend_id(native) not in _disabled:
@@ -289,12 +302,43 @@ def attention_paths(q, native, kind):
     return [p for p in paths if p not in _disabled]
 
 
-def biased_attention(q, k, v, plan, scale=None, native=None, kind="exact"):
+def _device_fault(error):
+    accelerator = getattr(torch, "AcceleratorError", None)
+    message = str(error)
+    return (accelerator is not None and isinstance(error, accelerator)) or "CUDA error" in message or "illegal memory access" in message
+
+
+PATH_ERRORS = (RuntimeError, NotImplementedError, AttributeError, TypeError, ValueError, ImportError)
+
+
+def _disable(name, error):
+    _disabled.add(name)
+    log.warning("RAMP: the %s path failed and is off for this session (%s: %s).", name, type(error).__name__, str(error).splitlines()[0][:200] if str(error) else "")
+
+
+def biased_attention(q, k, v, plan, scale=None, native=None, kind="exact", patch=None):
     """Exact softmax attention with logit bias qx @ kx.T on [B, H, S, D] heads, returned as [B, S, H * D]."""
     scale = q.shape[-1] ** -0.5 if scale is None else scale
-    for path in attention_paths(q, native, kind):
+    subset = None if native is None else lambda qc, kc, vc, sc: _native_call(native, qc, kc, vc, sc)
+    for path in attention_paths(q, native, kind, patched=patch is not None):
         try:
-            if path == "native":
+            if path == "patch":
+                out = None
+                if hasattr(patch, "biased") and "key bias" not in _disabled:
+                    try:
+                        out = patch.biased(q, k, v, plan, scale, lambda rows: biased_attention(
+                            q[:, :, :rows], k, v, leading_rows(plan, rows), scale, native, kind))
+                    except PATH_ERRORS as error:
+                        if _device_fault(error):
+                            raise
+                        _disable("key bias", error)
+                if out is None:
+                    out = corrected_attention(q, k, v, plan, scale, patch, subset)
+                else:
+                    path = "key bias"
+            elif path == "corrected":
+                out = corrected_attention(q, k, v, plan, scale, subset, subset)
+            elif path == "native":
                 out = decomposed_attention(q, k, v, plan, scale, native)
             else:
                 out = partitioned_attention(q, k, v, plan, scale, LSE_KERNELS[path])
@@ -302,8 +346,10 @@ def biased_attention(q, k, v, plan, scale=None, native=None, kind="exact"):
             return out
         except torch.OutOfMemoryError:
             raise
-        except (RuntimeError, NotImplementedError, AttributeError, TypeError, ValueError, ImportError):
-            _disabled.add("native " + backend_id(native) if path == "native" else path)
+        except PATH_ERRORS as error:
+            if _device_fault(error):
+                raise
+            _disable(path + " " + backend_id(native) if path in ("native", "corrected") else path, error)
     plan["path"] = "widened"
     return widened_attention(q, k, v, plan, scale)
 
@@ -338,6 +384,11 @@ def sage_lse_attention(q, k, v, scale):
 LSE_KERNELS = {"sage": sage_lse_attention, "cudnn": cudnn_lse_attention, "efficient": lse_attention}
 
 
+def _kernel_safe(t):
+    span = 1 + sum((size - 1) * stride for size, stride in zip(t.shape, t.stride()))
+    return t.contiguous() if span > INT32_SPAN else t
+
+
 def _head_chunk(heads, per_head):
     return max(1, min(heads, CHUNK_BYTES // max(1, per_head)))
 
@@ -361,18 +412,166 @@ def partitioned_attention(q, k, v, plan, scale, kernel=lse_attention):
     for h0 in range(0, heads, chunk):
         h1 = min(heads, h0 + chunk)
         parts, levels = [], []
+        qc = _kernel_safe(q[:, h0:h1])
         for idx in groups:
             if idx.numel() == seq:
-                kp, vp = k[:, h0:h1], v[:, h0:h1]
+                kp, vp = _kernel_safe(k[:, h0:h1]), _kernel_safe(v[:, h0:h1])
             else:
                 kp, vp = k[:, h0:h1].index_select(2, idx), v[:, h0:h1].index_select(2, idx)
-            o, lse = kernel(q[:, h0:h1], kp, vp, scale)
+            o, lse = kernel(qc, kp, vp, scale)
             parts.append(o.transpose(1, 2))
             levels.append(lse.to(work).transpose(1, 2))
             del kp, vp, o, lse
         out[:, :, h0:h1] = _mix(parts, levels, bias, plan.get("share", False), work)
-        del parts, levels
+        del parts, levels, qc
     return out.reshape(b, seq, heads * dim)
+
+
+def corrected_attention(q, k, v, plan, scale, stock, subset=None):
+    """The merge built on the attention in use: its own output over all keys, each anchored group's share from one call with an indicator in place of V, and each anchored group's output over its own keys."""
+    b, heads, seq, dim = q.shape
+    anchored = [g for g in range(len(plan["groups"])) if g != plan["free"]]
+    if not anchored:
+        return stock(q, k, v, scale).transpose(1, 2).reshape(b, seq, heads * dim)
+    if len(anchored) > dim:
+        raise ValueError("more anchored key groups than head width")
+    work = torch.promote_types(v.dtype, torch.float32)
+    width = torch.finfo(work).bits // 8
+    chunk = max(1, min(heads, PATCH_CHUNK_BYTES // max(1, b * seq * dim * (4 * v.element_size() + 3 * width))))
+    bias = plan["biases"][anchored].to(work).T.reshape(1, 1, seq, len(anchored))
+    gain = bias.exp()
+    held_mask = bias < 0
+    tiny = torch.finfo(work).tiny
+    out = torch.empty(b, seq, heads, dim, dtype=v.dtype, device=v.device)
+    for h0 in range(0, heads, chunk):
+        h1 = min(heads, h0 + chunk)
+        qc, kc, vc = _kernel_safe(q[:, h0:h1]), _kernel_safe(k[:, h0:h1]), _kernel_safe(v[:, h0:h1])
+        indicator = torch.zeros_like(vc)
+        for j, g in enumerate(anchored):
+            indicator[..., j].index_fill_(2, plan["groups"][g], 1.0)
+        shares = stock(qc, kc, indicator, scale)[..., :len(anchored)].to(work).clamp_(0.0, 1.0)
+        del indicator
+        if plan.get("share", False):
+            held = (shares * gain * held_mask).sum(-1, keepdim=True)
+            free_total = 1.0 - (shares * held_mask).sum(-1, keepdim=True) + (shares * (gain - 1.0) * ~held_mask).sum(-1, keepdim=True)
+            only_held = free_total <= tiny
+            factor = torch.where(only_held, torch.zeros_like(free_total), (1.0 - held).clamp_min(0.0) / free_total.clamp_min(tiny))
+            coef = torch.where(held_mask, torch.where(only_held, gain * shares / held.clamp_min(tiny), (gain - factor) * shares), factor * shares * (gain - 1.0))
+        else:
+            norm = 1.0 + (shares * (gain - 1.0)).sum(-1, keepdim=True)
+            factor = 1.0 / norm
+            coef = shares * (gain - 1.0) / norm
+        del shares
+        acc = stock(qc, kc, vc, scale).to(work).mul_(factor)
+        for j, g in enumerate(anchored):
+            idx = plan["groups"][g]
+            kg, vg = kc.index_select(2, idx), vc.index_select(2, idx)
+            group_out = subset(qc, kg, vg, scale) if subset is not None else F.scaled_dot_product_attention(qc, kg, vg, scale=scale)
+            del kg, vg
+            acc.addcmul_(group_out, coef[..., j:j + 1])
+            del group_out
+        out[:, :, h0:h1] = acc.transpose(1, 2)
+        del acc, coef, factor, qc, kc, vc
+    return out.reshape(b, seq, heads * dim)
+
+
+def conditioning_rows(segments):
+    """Rows ahead of the target audio and video: text and every reference or keyframe."""
+    return min((a for a, _, kind in segments if kind in TARGET_KINDS), default=0)
+
+
+def spark_available(device, head_dim=128):
+    return _spark_available(str(device), head_dim)
+
+
+@functools.lru_cache(maxsize=None)
+def _spark_available(device, head_dim):
+    try:
+        import inspect
+
+        import comfy_kitchen as ck
+    except ImportError:
+        return False
+    check = getattr(ck, "sol_attn_is_available", None)
+    if check is None or "key_order_from" not in inspect.signature(ck.sol_attn).parameters:
+        return False
+    try:
+        return bool(check(torch.device(device), head_dim=head_dim))
+    except TypeError:
+        return head_dim == 128 and bool(check(torch.device(device)))
+
+
+def spark_attention(prefix, keep=SPARK_KEEP):
+    """Spark-Attn through comfy-kitchen on [B, H, S, D] heads: the conditioning rows read exactly, the target rows regrouped by key, keep of the key blocks exact per query block."""
+    import comfy_kitchen as ck
+
+    def sinks(seq):
+        blocks = min(-(-prefix // SPARK_BLOCK), -(-seq // SPARK_BLOCK))
+        return blocks, blocks * SPARK_BLOCK
+
+    def stock(q, k, v, scale):
+        seq = q.shape[2]
+        blocks, start = sinks(seq)
+        qs, ks, vs = (_kernel_safe(t).transpose(1, 2) for t in (q, k, v))
+        out = ck.sol_attn(qs, ks, vs, tau=1.3, scale=scale, sink_blocks=[0, blocks], sink_q=[0, blocks],
+                          topk_ratio=keep, key_order_from=start if start < seq else None)
+        return out.transpose(1, 2)
+
+    def biased(q, k, v, plan, scale, leading):
+        """One call with the anchors as a per-key bias on the exact sink blocks, where every target row carries the same bias; the conditioning rows from leading. None where that does not hold."""
+        b, heads, seq, dim = q.shape
+        key_bias = spark_key_bias(plan, prefix)
+        if key_bias is None:
+            return None
+        blocks = sinks(seq)[0]
+        chunk = max(1, min(heads, PATCH_CHUNK_BYTES // max(1, b * seq * dim * 9 * q.element_size())))
+        out = torch.empty(b, seq, heads, dim, dtype=v.dtype, device=v.device)
+        for h0 in range(0, heads, chunk):
+            h1 = min(heads, h0 + chunk)
+            qs, ks, vs = (_kernel_safe(t[:, h0:h1]).transpose(1, 2) for t in (q, k, v))
+            out[:, :, h0:h1] = ck.sol_attn(qs, ks, vs, tau=1.3, scale=scale, sink_blocks=[0, blocks], sink_q=[0, blocks],
+                                           key_bias=key_bias, topk_ratio=keep)
+            del qs, ks, vs
+        out = out.view(b, seq, heads * dim)
+        out[:, :prefix] = leading(prefix)
+        return out
+
+    stock.label = "Spark-Attn on comfy-kitchen"
+    stock.biased = biased
+    return stock
+
+
+def spark_key_bias(plan, prefix):
+    """The anchors as one bias per key, where every row from prefix on carries the same bias and every anchored key sits in the exact sink blocks; share holds no group below 1 there. Kept on the plan."""
+    if "spark_key_bias" in plan:
+        return plan["spark_key_bias"]
+    plan["spark_key_bias"] = None
+    biases = plan["biases"]
+    seq = biases.shape[1]
+    if not 0 < prefix < seq:
+        return None
+    sink_end = min(-(-prefix // SPARK_BLOCK), -(-seq // SPARK_BLOCK)) * SPARK_BLOCK
+    level = biases[:, prefix:prefix + 1]
+    if not torch.equal(biases[:, prefix:], level.expand(-1, seq - prefix)):
+        return None
+    if plan.get("share", False) and bool((level < 0).any()):
+        return None
+    key_bias = torch.zeros(seq, dtype=torch.float32, device=biases.device)
+    for g, idx in enumerate(plan["groups"]):
+        if g == plan["free"] or idx.numel() == 0:
+            continue
+        if int(idx.max()) >= sink_end:
+            return None
+        key_bias.index_fill_(0, idx, float(level[g, 0]))
+    plan["spark_key_bias"] = key_bias
+    return key_bias
+
+
+def leading_rows(plan, stop):
+    """The plan for the first stop query rows."""
+    active, plain = plan["active"], plan["plain"]
+    return {**plan, "qx": plan["qx"][:stop], "biases": plan["biases"][:, :stop],
+            "active": active[active < stop], "plain": plain[plain < stop]}
 
 
 _short_keys_refused = set()
@@ -388,8 +587,8 @@ def _native_call(native, q, k, v, scale):
         return native(q, k, v, q.shape[1], skip_reshape=True, skip_output_reshape=True, scale=scale)
     except torch.OutOfMemoryError:
         raise
-    except Exception:
-        if not short:
+    except Exception as error:
+        if not short or _device_fault(error):
             raise
         _short_keys_refused.add(name)
         return F.scaled_dot_product_attention(q, k, v, scale=scale)

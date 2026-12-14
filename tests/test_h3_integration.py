@@ -4,6 +4,7 @@ import pathlib
 import sys
 import types
 import unittest
+import unittest.mock
 
 import torch
 import torch.nn.functional as F
@@ -145,6 +146,30 @@ class H3Forward(unittest.TestCase):
         self.assertSame(self.run_model(blocks_replace=self.spark_like_blocks()),
                         self.run_model([spec()], blocks_replace=self.spark_like_blocks()))
         self.assertDiffers(self.run_model(), self.run_model(blocks_replace=self.spark_like_blocks()))
+
+    def test_block_patch_attention_runs_spark_where_available(self):
+        prefixes = []
+
+        def spark(prefix):
+            prefixes.append(prefix)
+
+            def stock(q, k, v, scale):
+                return F.scaled_dot_product_attention(q, k, v, scale=scale)
+
+            stock.label = "fake spark"
+            return stock
+
+        anchors = [spec(strength=0.3)]
+        expected = self.run_model(anchors)
+        with unittest.mock.patch.object(nodes, "spark_available", lambda device: True), \
+                unittest.mock.patch.object(nodes, "spark_attention", spark):
+            self.assertClose(expected, self.run_model(anchors, blocks_replace=self.spark_like_blocks()))
+            self.assertTrue(prefixes)
+            self.assertEqual(len(set(prefixes)), 1)
+            prefixes.clear()
+            self.assertSame(self.run_model(blocks_replace=self.spark_like_blocks()),
+                            self.run_model([spec()], blocks_replace=self.spark_like_blocks()))
+            self.assertFalse(prefixes)
 
     def patch_forwards(self, forward):
         for block in self.model.blocks:

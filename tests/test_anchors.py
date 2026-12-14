@@ -1,7 +1,10 @@
 import importlib.util
 import math
 import pathlib
+import sys
+import types
 import unittest
+import unittest.mock
 
 import torch
 import torch.nn.functional as F
@@ -354,6 +357,115 @@ class Attention(unittest.TestCase):
         anchors.biased_attention(q, k, v, plan, native=comfy_like, kind="int8")
         self.assertEqual(plan["path"], "native")
         self.assertTrue(torch.allclose(out, dense(q, k, v, qx, kx), atol=1e-10))
+
+    def test_conditioning_rows_end_at_the_target(self):
+        segments = [(0, 10, "text"), (10, 30, "ref_img"), (30, 34, "ref_audio"), (34, 40, "audio"), (40, 90, "video")]
+        self.assertEqual(anchors.conditioning_rows(segments), 34)
+        self.assertEqual(anchors.conditioning_rows(segments[:3] + segments[4:]), 40)
+
+    def test_device_fault_is_raised_and_disables_nothing(self):
+        q, k, v = (torch.randn(1, 2, 16, 8, dtype=torch.float64) for _ in range(3))
+        qx = torch.randn(16, 1, dtype=torch.float64)
+        kx = torch.zeros(16, 1, dtype=torch.float64)
+        kx[4:8] = 1.0
+
+        def faulted(*args, **kwargs):
+            raise RuntimeError("CUDA error: an illegal memory access was encountered")
+
+        with self.assertRaises(RuntimeError):
+            anchors.biased_attention(q, k, v, anchors.prepare(qx, kx, q.device), native=faulted, kind="int8")
+        self.assertEqual(anchors._disabled, set())
+
+        def triton_faulted(*args, **kwargs):
+            raise RuntimeError("Triton Error [CUDA]: an illegal memory access was encountered")
+
+        with self.assertRaises(RuntimeError):
+            anchors.biased_attention(q, k, v, anchors.prepare(qx, kx, q.device), native=triton_faulted, kind="int8")
+        self.assertEqual(anchors._disabled, set())
+
+    def corrected_case(self, seed, share):
+        torch.manual_seed(seed)
+        q, k, v = (torch.randn(1, 3, 24, 8, dtype=torch.float64) for _ in range(3))
+        qx = torch.randn(24, 2, dtype=torch.float64) * 1.5
+        qx[18:] = 0.0
+        qx[2, 0] = anchors.MIN_LOG_STRENGTH
+        kx = torch.zeros(24, 2, dtype=torch.float64)
+        kx[3:8, 0] = 1.0
+        kx[10:15, 1] = 1.0
+        kx[12:14, 0] = 1.0
+        return q, k, v, anchors.prepare(qx, kx, q.device, share=share)
+
+    def test_corrected_path_matches_partition(self):
+        def stock(qc, kc, vc, scale):
+            return F.scaled_dot_product_attention(qc, kc, vc, scale=scale)
+
+        for seed, share in ((21, False), (22, True), (23, True)):
+            q, k, v, plan = self.corrected_case(seed, share)
+            scale = q.shape[-1] ** -0.5
+            expected = anchors.partitioned_attention(q, k, v, plan, scale)
+            self.assertTrue(torch.allclose(anchors.corrected_attention(q, k, v, plan, scale, stock), expected, atol=1e-10))
+            plain = stock(q, k, v, scale).transpose(1, 2).reshape(1, 24, -1)
+            self.assertTrue(torch.allclose(anchors.corrected_attention(q, k, v, plan, scale, stock)[:, 18:], plain[:, 18:], atol=1e-10))
+
+    def test_patch_runs_first_and_its_failure_falls_back(self):
+        q, k, v, plan = self.corrected_case(24, True)
+        calls = []
+
+        def stock(qc, kc, vc, scale):
+            calls.append(1)
+            return F.scaled_dot_product_attention(qc, kc, vc, scale=scale)
+
+        out = anchors.biased_attention(q, k, v, plan, patch=stock)
+        self.assertEqual(plan["path"], "patch")
+        self.assertTrue(calls)
+        self.assertTrue(torch.allclose(out, anchors.partitioned_attention(q, k, v, plan, q.shape[-1] ** -0.5), atol=1e-10))
+
+        def refuses(*args):
+            raise ValueError("shape")
+
+        anchors.biased_attention(q, k, v, plan, patch=refuses)
+        self.assertEqual(plan["path"], "efficient")
+
+    def spark_case(self, strengths, share, uniform):
+        torch.manual_seed(31)
+        q, k, v = (torch.randn(1, 2, 40, 8, dtype=torch.float64) for _ in range(3))
+        qx = torch.zeros(40, 2, dtype=torch.float64)
+        qx[2:6] = 0.4
+        qx[12:] = torch.tensor([math.log(s) for s in strengths], dtype=torch.float64)
+        if not uniform:
+            qx[30:, 0] = 0.0
+        kx = torch.zeros(40, 2, dtype=torch.float64)
+        kx[4:8, 0] = 1.0
+        kx[8:12, 1] = 1.0
+        return q, k, v, anchors.prepare(qx, kx, q.device, share=share)
+
+    def test_spark_key_bias_matches_the_exact_bias_in_one_call(self):
+        calls = []
+
+        def sol_attn(q, k, v, tau=1.0, scale=None, sink_blocks=None, sink_q=None, key_bias=None, topk_ratio=0.0, key_order_from=None):
+            calls.append(key_bias is not None)
+            mask = None if key_bias is None else key_bias.to(q.dtype).view(1, 1, 1, -1)
+            return F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_mask=mask, scale=scale).transpose(1, 2)
+
+        anchors._disabled.difference_update({"patch", "key bias"})
+        cases = (((3.0, 2.0), False, True, "key bias"), ((3.0, 0.5), False, True, "key bias"), ((3.0, 2.0), True, True, "key bias"),
+                 ((3.0, 0.5), True, True, "patch"), ((3.0, 2.0), False, False, "patch"))
+        with unittest.mock.patch.dict(sys.modules, {"comfy_kitchen": types.SimpleNamespace(sol_attn=sol_attn)}):
+            stock = anchors.spark_attention(12)
+            for strengths, share, uniform, path in cases:
+                q, k, v, plan = self.spark_case(strengths, share, uniform)
+                calls.clear()
+                out = anchors.biased_attention(q, k, v, plan, patch=stock)
+                self.assertEqual(plan["path"], path)
+                self.assertTrue(torch.allclose(out, anchors.partitioned_attention(q, k, v, plan, q.shape[-1] ** -0.5), atol=1e-10))
+                if path == "key bias":
+                    self.assertEqual(calls, [True])
+
+    def test_views_past_int32_offsets_are_copied_for_kernels(self):
+        wide = torch.empty_strided((1, 1, 120000, 128), (0, 128, 18432, 1), device="meta")
+        self.assertTrue(anchors._kernel_safe(wide).is_contiguous())
+        narrow = torch.empty_strided((1, 1, 60000, 128), (0, 128, 18432, 1), device="meta")
+        self.assertIs(anchors._kernel_safe(narrow), narrow)
 
 
 if __name__ == "__main__":
