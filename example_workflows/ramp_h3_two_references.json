@@ -29,7 +29,7 @@
       "outputs": [],
       "title": "RAMP",
       "widgets_values": [
-        "## RAMP: Reference Attention Mass Partitioning\n\nPer-reference strength for MiniMax H3. Each **RAMP Reference** names one reference by its tag and sets how much attention it gets. **Apply RAMP** patches the model; the conditioning is untouched.\n\n**This example:** the hero (`<Picture 1>`) stays at stock and the kaiju (`<Picture 2>`) is dialed to `0.5`, where only its red accents come through. At `0.0` the model invents its own robot; at `2.0` the reference's black armour and comic style take over the frame.\n\n### RAMP Reference\n| | |\n|---|---|\n| `reference`, `index` | The tag: Picture 2 is `<Picture 2>` |\n| `strength` | `0.0` absent, `1.0` stock, above `1.0` boosted |\n| `late_strength` | Strength on the last step, blended over sampling |\n| `binding` | The prompt's link to it, relative to strength |\n| `body` | `latent` rows, `vision` tokens, or `both` |\n| `clip_start`, `clip_end` | Where in the clip `strength` applies |\n| `outside_strength` | Strength outside the window and mask |\n| `mask` | Optional, where in the frame |\n\nChain several through `ramp`.\n\n### Apply RAMP\n| | |\n|---|---|\n| `branches` | `both`, or `positive` to leave the negative pass stock |\n| `scale` | `share` (RAMP) or `multiplier` (logit bias) |\n| `full_at` | `0.25` for pictures and characters, `1.0` for video |\n\nA step with every reference at `1.0` runs the model's own attention.\n\n[https://github.com/WASasquatch/ramp-comfyui](https://github.com/WASasquatch/ramp-comfyui)"
+        "## RAMP: Reference Attention Mass Partitioning\n\nPer-reference strength for MiniMax H3. Each **RAMP Reference** names one reference by its tag and sets how much attention it gets. **Apply RAMP** patches the model; the conditioning is untouched.\n\n**This example:** the hero (`<Picture 1>`) stays at stock and the kaiju (`<Picture 2>`) is dialed to `0.5`, where only its red accents come through. At `0.0` the model invents its own robot; at `2.0` the reference's black armour and comic style take over the frame.\n\n### RAMP Reference\n| | |\n|---|---|\n| `reference`, `index` | The tag: Picture 2 is `<Picture 2>` |\n| `strength` | `0.0` absent, `1.0` stock, above `1.0` boosted |\n| `late_strength` | Strength on the last step, blended over sampling |\n| `binding` | The prompt's link to it, relative to strength |\n| `body` | `latent` rows, `vision` tokens, or `both` |\n| `clip_start`, `clip_end` | Where in the clip `strength` applies |\n| `outside_strength` | Strength outside the window and mask |\n| `mask` | Optional, where in the frame |\n\nChain several through `ramp`.\n\n### Apply RAMP\n| | |\n|---|---|\n| `branches` | `both`, or `positive` to leave the negative pass stock |\n| `scale` | `share` (RAMP) or `multiplier` (logit bias) |\n| `full_at` | `0.25` for pictures and characters, `1.0` for video |\n| `sparse` | Under sparse attention on long clips: `accurate`, or `fast` for a quarter less time with strength about 20% high |\n\nA step with every reference at `1.0` runs the model's own attention.\n\n[https://github.com/WASasquatch/ramp-comfyui](https://github.com/WASasquatch/ramp-comfyui)"
       ],
       "widgets_values_named": {
         "text": "## RAMP: Reference Attention Mass Partitioning\n\nPer-reference strength for MiniMax H3. Each **RAMP Reference** names one reference by its tag and sets how much attention it gets. **Apply RAMP** patches the model; the conditioning is untouched.\n\n**This example:** the hero (`<Picture 1>`) stays at stock and the kaiju (`<Picture 2>`) is dialed to `0.5`, where only its red accents come through. At `0.0` the model invents its own robot; at `2.0` the reference's black armour and comic style take over the frame.\n\n### RAMP Reference\n| | |\n|---|---|\n| `reference`, `index` | The tag: Picture 2 is `<Picture 2>` |\n| `strength` | `0.0` absent, `1.0` stock, above `1.0` boosted |\n| `late_strength` | Strength on the last step, blended over sampling |\n| `binding` | The prompt's link to it, relative to strength |\n| `body` | `latent` rows, `vision` tokens, or `both` |\n| `clip_start`, `clip_end` | Where in the clip `strength` applies |\n| `outside_strength` | Strength outside the window and mask |\n| `mask` | Optional, where in the frame |\n\nChain several through `ramp`.\n\n### Apply RAMP\n| | |\n|---|---|\n| `branches` | `both`, or `positive` to leave the negative pass stock |\n| `scale` | `share` (RAMP) or `multiplier` (logit bias) |\n| `full_at` | `0.25` for pictures and characters, `1.0` for video |\n\nA step with every reference at `1.0` runs the model's own attention.\n\n[https://github.com/WASasquatch/ramp-comfyui](https://github.com/WASasquatch/ramp-comfyui)"
@@ -1058,7 +1058,7 @@
       ],
       "size": [
         300,
-        160
+        186
       ],
       "flags": {},
       "order": 14,
@@ -1112,6 +1112,16 @@
             "name": "full_at"
           },
           "link": null
+        },
+        {
+          "localized_name": "sparse",
+          "name": "sparse",
+          "shape": 7,
+          "type": "COMBO",
+          "widget": {
+            "name": "sparse"
+          },
+          "link": null
         }
       ],
       "outputs": [
@@ -1128,12 +1138,14 @@
       "widgets_values": [
         "both",
         "share",
-        0.25
+        0.25,
+        "accurate"
       ],
       "widgets_values_named": {
         "branches": "both",
         "scale": "share",
-        "full_at": 0.25
+        "full_at": 0.25,
+        "sparse": "accurate"
       }
     },
     {

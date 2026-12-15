@@ -15,12 +15,14 @@ REFERENCE_KINDS = ("Picture", "Video", "Audio")
 BODIES = ("both", "latent", "vision")
 BRANCHES = ("both", "positive")
 SCALES = ("share", "multiplier")
+SPARSE_MODES = ("accurate", "fast")
 CHUNK_BYTES = 512 * 1024 * 1024
 INT32_SPAN = 2 ** 31 - 1
 PATCH_CHUNK_BYTES = 4 * CHUNK_BYTES
 SPARK_KEEP = 0.2
 SPARK_BLOCK = 64
 SPARK_MIN_TOKENS = 12288
+SPARK_WIDTHS = (64, 96, 128, 256)
 TARGET_KINDS = ("audio", "video")
 
 
@@ -224,6 +226,7 @@ def build_bias(segments, signature, groups, vision_ok, tags, anchors, progress, 
 INT8_BACKENDS = ("attention_comfy_kitchen_int8", "attention_sage", "attention3_sage")
 EXACT_BACKENDS = ("attention_pytorch", "attention_flash", "attention_xformers", "attention_basic",
                   "attention_sub_quad", "attention_split")
+SPARSE_BACKENDS = ("attention_comfy_kitchen_sol",)
 _disabled = set()
 
 
@@ -234,13 +237,13 @@ def backend_id(fn):
 
 
 def backend_kind(fn):
-    """int8: quantized exact softmax, which the native decomposition can run through. exact: full precision. approximate: anything that picks its own keys (sol, spark) or is unknown, which only the partition reproduces."""
+    """int8: quantized exact softmax, which the native decomposition can run through. exact: full precision. sparse: picks its own keys and holds no reference exact. unknown: anything else."""
     name = getattr(getattr(fn, "func", fn), "__name__", "")
     if name in INT8_BACKENDS:
         return "int8"
     if name in EXACT_BACKENDS or fn is None:
         return "exact"
-    return "approximate"
+    return "sparse" if name in SPARSE_BACKENDS else "unknown"
 
 
 def prepare(qx, kx, device, share=False):
@@ -248,6 +251,8 @@ def prepare(qx, kx, device, share=False):
     patterns, inverse = torch.unique(kx, dim=0, return_inverse=True)
     groups = [(inverse == p).nonzero().flatten().to(device) for p in range(patterns.shape[0])]
     active = (qx != 0).any(dim=1)
+    biases = (qx @ patterns.to(qx.dtype).T).T.contiguous()
+    anchored = kx.any(dim=1).nonzero()
     return {
         "qx": qx.to(device),
         "kx": kx.to(device),
@@ -255,8 +260,10 @@ def prepare(qx, kx, device, share=False):
         "free": next((p for p in range(patterns.shape[0]) if not patterns[p].any()), None),
         "active": active.nonzero().flatten().to(device),
         "plain": (~active).nonzero().flatten().to(device),
-        "biases": (qx @ patterns.to(qx.dtype).T).T.contiguous().to(device),
+        "biases": biases.to(device),
         "share": bool(share),
+        "pure": not share or not bool((biases < 0).any()),
+        "reach": int(anchored.max()) + 1 if anchored.numel() else 0,
     }
 
 
@@ -291,9 +298,7 @@ def attention_paths(q, native, kind, patched=False):
     paths = []
     if patched:
         paths.append("patch")
-    if kind == "approximate" and native is not None and "corrected " + backend_id(native) not in _disabled:
-        paths.append("corrected")
-    if kind in ("int8", "approximate") and low and _sage_installed():
+    if kind != "exact" and low and _sage_installed():
         paths.append("sage")
     if kind == "int8" and native is not None and "native " + backend_id(native) not in _disabled:
         paths.append("native")
@@ -317,28 +322,34 @@ def _disable(name, error):
     log.warning("RAMP: the %s path failed and is off for this session (%s: %s).", name, type(error).__name__, str(error).splitlines()[0][:200] if str(error) else "")
 
 
-def biased_attention(q, k, v, plan, scale=None, native=None, kind="exact", patch=None):
+def biased_attention(q, k, v, plan, scale=None, native=None, kind="exact", patch=None, fast=False):
     """Exact softmax attention with logit bias qx @ kx.T on [B, H, S, D] heads, returned as [B, S, H * D]."""
     scale = q.shape[-1] ** -0.5 if scale is None else scale
-    subset = None if native is None else lambda qc, kc, vc, sc: _native_call(native, qc, kc, vc, sc)
+    subset = None if native is None or kind in ("sparse", "unknown") else lambda qc, kc, vc, sc: _native_call(native, qc, kc, vc, sc)
     for path in attention_paths(q, native, kind, patched=patch is not None):
         try:
             if path == "patch":
                 out = None
-                if hasattr(patch, "biased") and "key bias" not in _disabled:
+                routes = []
+                if fast and hasattr(patch, "keyed"):
+                    routes.append(("key bias", lambda: patch.keyed(q, k, v, plan, scale, lambda rows: biased_attention(
+                        q[:, :, :rows], k, v, leading_rows(plan, rows), scale, native, kind))))
+                if hasattr(patch, "widened"):
+                    routes.append(("widened", lambda: patch.widened(q, k, v, plan, scale)))
+                for name, route in routes:
+                    if name in _disabled:
+                        continue
                     try:
-                        out = patch.biased(q, k, v, plan, scale, lambda rows: biased_attention(
-                            q[:, :, :rows], k, v, leading_rows(plan, rows), scale, native, kind))
+                        out = route()
                     except PATH_ERRORS as error:
                         if _device_fault(error):
                             raise
-                        _disable("key bias", error)
+                        _disable(name, error)
+                    if out is not None:
+                        path = name
+                        break
                 if out is None:
                     out = corrected_attention(q, k, v, plan, scale, patch, subset)
-                else:
-                    path = "key bias"
-            elif path == "corrected":
-                out = corrected_attention(q, k, v, plan, scale, subset, subset)
             elif path == "native":
                 out = decomposed_attention(q, k, v, plan, scale, native)
             else:
@@ -350,7 +361,7 @@ def biased_attention(q, k, v, plan, scale=None, native=None, kind="exact", patch
         except PATH_ERRORS as error:
             if _device_fault(error):
                 raise
-            _disable(path + " " + backend_id(native) if path in ("native", "corrected") else path, error)
+            _disable(path + " " + backend_id(native) if path == "native" else path, error)
     plan["path"] = "widened"
     return widened_attention(q, k, v, plan, scale)
 
@@ -510,16 +521,41 @@ def spark_attention(prefix, keep=SPARK_KEEP):
         blocks = min(-(-prefix // SPARK_BLOCK), -(-seq // SPARK_BLOCK))
         return blocks, blocks * SPARK_BLOCK
 
-    def stock(q, k, v, scale):
-        seq = q.shape[2]
+    def run(qs, ks, vs, scale):
+        seq = qs.shape[1]
         blocks, start = sinks(seq)
-        qs, ks, vs = (_kernel_safe(t).transpose(1, 2) for t in (q, k, v))
-        out = ck.sol_attn(qs, ks, vs, tau=1.3, scale=scale, sink_blocks=[0, blocks], sink_q=[0, blocks],
-                          topk_ratio=keep, key_order_from=start if start < seq else None)
-        return out.transpose(1, 2)
+        return ck.sol_attn(qs, ks, vs, tau=1.3, scale=scale, sink_blocks=[0, blocks], sink_q=[0, blocks],
+                           topk_ratio=keep, key_order_from=start if start < seq else None)
 
-    def biased(q, k, v, plan, scale, leading):
-        """One call with the anchors as a per-key bias on the exact sink blocks, where every target row carries the same bias; the conditioning rows from leading. None where that does not hold."""
+    def stock(q, k, v, scale):
+        return run(*(_kernel_safe(t).transpose(1, 2) for t in (q, k, v)), scale).transpose(1, 2)
+
+    def widened(q, k, v, plan, scale):
+        """One call with the bias as extra head dimensions: query rows carry log strength, anchored key rows carry 1 / scale. Exact on the conditioning blocks for every row pattern. None where share holds a group below 1, an anchored key sits past those blocks, or no kernel width fits."""
+        b, heads, seq, dim = q.shape
+        columns = plan["qx"].shape[1]
+        width = next((w for w in SPARK_WIDTHS if w >= dim + columns and spark_available(q.device, w)), None)
+        if width is None or not plan["pure"] or plan["reach"] > sinks(seq)[1]:
+            return None
+        extra = width - dim
+        qe = torch.zeros(seq, extra, dtype=q.dtype, device=q.device)
+        ke = torch.zeros(seq, extra, dtype=k.dtype, device=k.device)
+        qe[:, :columns] = plan["qx"]
+        ke[:, :columns] = plan["kx"] / scale
+        chunk = max(1, min(heads, PATCH_CHUNK_BYTES // max(1, b * seq * width * 4 * q.element_size())))
+        out = torch.empty(b, seq, heads, dim, dtype=v.dtype, device=v.device)
+        for h0 in range(0, heads, chunk):
+            h1 = min(heads, h0 + chunk)
+            n = h1 - h0
+            qs = torch.cat([q[:, h0:h1], qe.expand(b, n, seq, extra)], dim=-1).transpose(1, 2)
+            ks = torch.cat([k[:, h0:h1], ke.expand(b, n, seq, extra)], dim=-1).transpose(1, 2)
+            vs = F.pad(v[:, h0:h1], (0, extra)).transpose(1, 2)
+            out[:, :, h0:h1] = run(qs, ks, vs, scale)[..., :dim]
+            del qs, ks, vs
+        return out.view(b, seq, heads * dim)
+
+    def keyed(q, k, v, plan, scale, leading):
+        """One call at the kernel's own width with the anchors as a per-key bias on the exact conditioning blocks, the target rows in the clip's own order. Every target row carries the same bias; the conditioning rows come from leading. None where that does not hold."""
         b, heads, seq, dim = q.shape
         key_bias = spark_key_bias(plan, prefix)
         if key_bias is None:
@@ -538,32 +574,29 @@ def spark_attention(prefix, keep=SPARK_KEEP):
         return out
 
     stock.label = "Spark-Attn on comfy-kitchen"
-    stock.biased = biased
+    stock.widened = widened
+    stock.keyed = keyed
     return stock
 
 
 def spark_key_bias(plan, prefix):
-    """The anchors as one bias per key, where every row from prefix on carries the same bias and every anchored key sits in the exact sink blocks; share holds no group below 1 there. Kept on the plan."""
+    """The anchors as one bias per key, where every row from prefix on carries the same bias and every anchored key sits in the exact conditioning blocks; share holds no group below 1 there. Kept on the plan."""
     if "spark_key_bias" in plan:
         return plan["spark_key_bias"]
     plan["spark_key_bias"] = None
     biases = plan["biases"]
     seq = biases.shape[1]
-    if not 0 < prefix < seq:
+    if not 0 < prefix < seq or not plan["pure"]:
         return None
-    sink_end = min(-(-prefix // SPARK_BLOCK), -(-seq // SPARK_BLOCK)) * SPARK_BLOCK
     level = biases[:, prefix:prefix + 1]
     if not torch.equal(biases[:, prefix:], level.expand(-1, seq - prefix)):
         return None
-    if plan.get("share", False) and bool((level < 0).any()):
+    if plan["reach"] > min(-(-prefix // SPARK_BLOCK), -(-seq // SPARK_BLOCK)) * SPARK_BLOCK:
         return None
     key_bias = torch.zeros(seq, dtype=torch.float32, device=biases.device)
     for g, idx in enumerate(plan["groups"]):
-        if g == plan["free"] or idx.numel() == 0:
-            continue
-        if int(idx.max()) >= sink_end:
-            return None
-        key_bias.index_fill_(0, idx, float(level[g, 0]))
+        if g != plan["free"] and idx.numel():
+            key_bias.index_fill_(0, idx, float(level[g, 0]))
     plan["spark_key_bias"] = key_bias
     return key_bias
 

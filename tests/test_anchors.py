@@ -329,7 +329,8 @@ class Attention(unittest.TestCase):
             pass
 
         self.assertEqual(anchors.backend_kind(attention_comfy_kitchen_int8), "int8")
-        self.assertEqual(anchors.backend_kind(functools.partial(attention_comfy_kitchen_sol, tau=0.5)), "approximate")
+        self.assertEqual(anchors.backend_kind(functools.partial(attention_comfy_kitchen_sol, tau=0.5)), "sparse")
+        self.assertEqual(anchors.backend_kind(lambda: None), "unknown")
         self.assertEqual(anchors.backend_kind(attention_pytorch), "exact")
         self.assertEqual(anchors.backend_kind(None), "exact")
         self.assertNotEqual(anchors.backend_id(functools.partial(attention_comfy_kitchen_sol, tau=0.5)),
@@ -426,40 +427,80 @@ class Attention(unittest.TestCase):
         anchors.biased_attention(q, k, v, plan, patch=refuses)
         self.assertEqual(plan["path"], "efficient")
 
-    def spark_case(self, strengths, share, uniform):
+    def spark_case(self, strengths, share, uniform, rows=40, late_key=None):
         torch.manual_seed(31)
-        q, k, v = (torch.randn(1, 2, 40, 8, dtype=torch.float64) for _ in range(3))
-        qx = torch.zeros(40, 2, dtype=torch.float64)
+        q, k, v = (torch.randn(1, 2, rows, 8, dtype=torch.float64) for _ in range(3))
+        qx = torch.zeros(rows, 2, dtype=torch.float64)
         qx[2:6] = 0.4
-        qx[12:] = torch.tensor([math.log(s) for s in strengths], dtype=torch.float64)
+        qx[12:] = torch.tensor([math.log(s) if s > 0 else anchors.MIN_LOG_STRENGTH for s in strengths], dtype=torch.float64)
         if not uniform:
             qx[30:, 0] = 0.0
-        kx = torch.zeros(40, 2, dtype=torch.float64)
+        kx = torch.zeros(rows, 2, dtype=torch.float64)
         kx[4:8, 0] = 1.0
         kx[8:12, 1] = 1.0
+        if late_key is not None:
+            kx[late_key, 1] = 1.0
         return q, k, v, anchors.prepare(qx, kx, q.device, share=share)
 
-    def test_spark_key_bias_matches_the_exact_bias_in_one_call(self):
+    def test_spark_carries_the_bias_as_head_dimensions_in_one_call(self):
+        widths = []
+
+        def sol_attn(q, k, v, tau=1.0, scale=None, sink_blocks=None, sink_q=None, topk_ratio=0.0, key_order_from=None):
+            widths.append(q.shape[-1])
+            return F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), scale=scale).transpose(1, 2)
+
+        anchors._disabled.difference_update({"patch", "widened"})
+        cases = (((3.0, 2.0), False, True, {}, "widened"), ((3.0, 0.5), False, True, {}, "widened"), ((3.0, 0.0), False, True, {}, "widened"),
+                 ((3.0, 2.0), True, True, {}, "widened"), ((3.0, 2.0), False, False, {}, "widened"),
+                 ((3.0, 0.5), True, True, {}, "patch"), ((3.0, 2.0), False, True, {"rows": 200, "late_key": 100}, "patch"))
+        with unittest.mock.patch.dict(sys.modules, {"comfy_kitchen": types.SimpleNamespace(sol_attn=sol_attn)}),                 unittest.mock.patch.object(anchors, "spark_available", lambda device, head_dim=128: True):
+            stock = anchors.spark_attention(12)
+            for strengths, share, uniform, shape, path in cases:
+                q, k, v, plan = self.spark_case(strengths, share, uniform, **shape)
+                widths.clear()
+                out = anchors.biased_attention(q, k, v, plan, patch=stock)
+                self.assertEqual(plan["path"], path)
+                self.assertTrue(torch.allclose(out, anchors.partitioned_attention(q, k, v, plan, q.shape[-1] ** -0.5), atol=1e-9))
+                if path == "widened":
+                    self.assertEqual(widths, [64])
+
+    def test_fast_spark_carries_the_bias_as_a_key_bias_at_the_kernel_width(self):
         calls = []
 
         def sol_attn(q, k, v, tau=1.0, scale=None, sink_blocks=None, sink_q=None, key_bias=None, topk_ratio=0.0, key_order_from=None):
-            calls.append(key_bias is not None)
+            calls.append((q.shape[-1], key_bias is not None, key_order_from))
             mask = None if key_bias is None else key_bias.to(q.dtype).view(1, 1, 1, -1)
             return F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_mask=mask, scale=scale).transpose(1, 2)
 
-        anchors._disabled.difference_update({"patch", "key bias"})
+        anchors._disabled.difference_update({"patch", "widened", "key bias"})
         cases = (((3.0, 2.0), False, True, "key bias"), ((3.0, 0.5), False, True, "key bias"), ((3.0, 2.0), True, True, "key bias"),
-                 ((3.0, 0.5), True, True, "patch"), ((3.0, 2.0), False, False, "patch"))
-        with unittest.mock.patch.dict(sys.modules, {"comfy_kitchen": types.SimpleNamespace(sol_attn=sol_attn)}):
+                 ((3.0, 2.0), False, False, "widened"), ((3.0, 0.5), True, True, "patch"))
+        kitchen = unittest.mock.patch.dict(sys.modules, {"comfy_kitchen": types.SimpleNamespace(sol_attn=sol_attn)})
+        with kitchen, unittest.mock.patch.object(anchors, "spark_available", lambda device, head_dim=128: True):
             stock = anchors.spark_attention(12)
             for strengths, share, uniform, path in cases:
                 q, k, v, plan = self.spark_case(strengths, share, uniform)
                 calls.clear()
-                out = anchors.biased_attention(q, k, v, plan, patch=stock)
+                out = anchors.biased_attention(q, k, v, plan, patch=stock, fast=True)
                 self.assertEqual(plan["path"], path)
-                self.assertTrue(torch.allclose(out, anchors.partitioned_attention(q, k, v, plan, q.shape[-1] ** -0.5), atol=1e-10))
+                self.assertTrue(torch.allclose(out, anchors.partitioned_attention(q, k, v, plan, q.shape[-1] ** -0.5), atol=1e-9))
                 if path == "key bias":
-                    self.assertEqual(calls, [True])
+                    self.assertEqual(calls, [(8, True, None)])
+            q, k, v, plan = self.spark_case((3.0, 2.0), False, True)
+            anchors.biased_attention(q, k, v, plan, patch=stock)
+            self.assertEqual(plan["path"], "widened")
+
+    def test_spark_keeps_the_kernel_width_where_no_wider_one_fits(self):
+        def sol_attn(q, k, v, tau=1.0, scale=None, sink_blocks=None, sink_q=None, topk_ratio=0.0, key_order_from=None):
+            self.assertEqual(q.shape[-1], 8)
+            return F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), scale=scale).transpose(1, 2)
+
+        anchors._disabled.difference_update({"patch", "widened"})
+        with unittest.mock.patch.dict(sys.modules, {"comfy_kitchen": types.SimpleNamespace(sol_attn=sol_attn)}),                 unittest.mock.patch.object(anchors, "spark_available", lambda device, head_dim=128: False):
+            q, k, v, plan = self.spark_case((3.0, 2.0), False, True)
+            out = anchors.biased_attention(q, k, v, plan, patch=anchors.spark_attention(12))
+            self.assertEqual(plan["path"], "patch")
+            self.assertTrue(torch.allclose(out, anchors.partitioned_attention(q, k, v, plan, q.shape[-1] ** -0.5), atol=1e-9))
 
     def test_views_past_int32_offsets_are_copied_for_kernels(self):
         wide = torch.empty_strided((1, 1, 120000, 128), (0, 128, 18432, 1), device="meta")

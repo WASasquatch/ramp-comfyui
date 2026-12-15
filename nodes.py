@@ -9,8 +9,8 @@ from .anchors import (
     BRANCHES,
     REFERENCE_KINDS,
     SCALES,
-    SPARK_KEEP,
     SPARK_MIN_TOKENS,
+    SPARSE_MODES,
     AnchorLayoutError,
     backend_id,
     backend_kind,
@@ -29,6 +29,9 @@ CONTEXT_KEY = "was_ramp"
 WRAPPER_KEY = "was_ramp"
 SPARSE_KEY = "was_ramp_sparse_block"
 RAMP_TYPE = "RAMP_REFERENCES"
+
+SPARK_ROUTES = {"key bias": ", anchors as a key bias", "widened": ", anchors as head dimensions",
+                "patch": ", corrected by each reference's share"}
 
 log = logging.getLogger("was_ramp")
 
@@ -66,11 +69,12 @@ def _stock_attention(attn):
 
 
 class AnchorAttention:
-    def __init__(self, anchors, previous=None, scale="share", full_at=1.0):
+    def __init__(self, anchors, previous=None, scale="share", full_at=1.0, sparse="accurate"):
         self.anchors = list(anchors)
         self.previous = previous
         self.scale = scale
         self.full_at = float(full_at)
+        self.fast = sparse == "fast"
         self._reported = set()
 
     def _report(self, key, message, *fmt):
@@ -126,10 +130,7 @@ class AnchorAttention:
             def run(inner):
                 if inner.get("attention") is not None:
                     inner = {**inner, "transformer_options": {**(inner.get("transformer_options") or {}), SPARSE_KEY: True}}
-                    if spark_available(args["img"].device):
-                        self._report(("block attention",), "RAMP: a block patch brings its own attention; anchored steps run Spark-Attn through comfy-kitchen, %d%% of key blocks exact.", round(SPARK_KEEP * 100))
-                    else:
-                        self._report(("block attention",), "RAMP: a block patch brings its own attention; anchored steps run the model's own attention.")
+                    self._report(("block attention",), "RAMP: a block patch brings its own attention; anchored steps run RAMP's in its place.")
                 return original({**inner, "attention": attention})
 
             return previous(args, {**extra, "original_block": run}) if previous is not None else run(args)
@@ -176,7 +177,8 @@ class AnchorAttention:
         if bias is not None:
             with _outside_allocation_graph():
                 plan = prepare(bias[0], bias[1], device, share=self.scale == "share")
-                spark_key_bias(plan, conditioning_rows(layout.segments))
+                if self.fast:
+                    spark_key_bias(plan, conditioning_rows(layout.segments))
         cache[key] = plan
         return plan
 
@@ -208,31 +210,20 @@ class AnchorAttention:
             return None
         return self._plan(kwargs.get("transformer_options") or {}, q.shape[-2], q.device)
 
-    def _patch(self, native, kwargs, q):
-        previous = self._previous(kwargs)
+    def _spark(self, native, kwargs, q):
         options = kwargs.get("transformer_options") or {}
         layout = options.get("minimax_h3_layout")
-        long = q.shape[2] >= SPARK_MIN_TOKENS
-        if layout is not None and (options.get(SPARSE_KEY) or (previous is not None and long)) and spark_available(q.device, q.shape[-1]):
+        sparse = options.get(SPARSE_KEY) or backend_kind(native) == "sparse"
+        if sparse and layout is not None and q.shape[2] >= SPARK_MIN_TOKENS and spark_available(q.device, q.shape[-1]):
             return spark_attention(conditioning_rows(layout.segments))
-        if previous is None or not long:
-            return None
-
-        def call(q, k, v, scale):
-            extra = {"skip_reshape": True, "skip_output_reshape": True, "transformer_options": options, "scale": scale, "_inside_attn_wrapper": True}
-            if hasattr(previous, "container_function"):
-                container = comfy_attention.AttentionTensorContainer
-                return previous.container_function(container(q), container(k), container(v), q.shape[1], **extra)
-            return previous(native, q, k, v, q.shape[1], **extra)
-
-        return call
+        return None
 
     def _biased(self, q, k, v, plan, native, kwargs):
-        patch = self._patch(native, kwargs, q)
-        out = biased_attention(q, k, v, plan, native=native, kind=backend_kind(native), patch=patch)
+        patch = self._spark(native, kwargs, q)
+        out = biased_attention(q, k, v, plan, native=native, kind=backend_kind(native), patch=patch, fast=self.fast)
         through = plan.get("path")
-        if through in ("patch", "key bias"):
-            through = getattr(patch, "label", "the attention patch's own kernel") + (", anchors as a key bias" if through == "key bias" else "")
+        if patch is not None and through in SPARK_ROUTES:
+            through = patch.label + SPARK_ROUTES[through]
         report = ("path", through, backend_id(native))
         if report not in self._reported:
             self._reported.add(report)
@@ -316,13 +307,16 @@ class WASApplyRamp:
                 "full_at": ("FLOAT", {"default": 0.25, "min": 0.01, "max": 1.0, "step": 0.01,
                                       "tooltip": "Where a reference reads as fully present. Strengths below 1 spread over 0 to this value; 1 is stock."}),
             },
+            "optional": {
+                "sparse": (list(SPARSE_MODES), {"tooltip": "Under sparse attention on long clips. accurate: anchors as extra head dimensions. fast: one key bias in the clip's own order, a quarter quicker, strength lands about 20% high."}),
+            },
         }
 
     RETURN_TYPES = ("MODEL",)
     FUNCTION = "apply"
     CATEGORY = "WAS RAMP"
 
-    def apply(self, model, ramp, branches, scale="share", full_at=0.25):
+    def apply(self, model, ramp, branches, scale="share", full_at=0.25, sparse="accurate"):
         if not _is_h3(model):
             raise ValueError("Apply RAMP needs a MiniMax H3 model.")
         specs = [dict(spec, branches=branches) for spec in ramp]
@@ -332,7 +326,7 @@ class WASApplyRamp:
         if isinstance(previous, AnchorAttention):
             specs = previous.anchors + specs
             previous = previous.previous
-        attention = AnchorAttention(specs, previous, scale, full_at)
+        attention = AnchorAttention(specs, previous, scale, full_at, sparse)
         transformer_options["optimized_attention_override"] = attention
         patched.model_options["transformer_options"] = transformer_options
         patched.remove_wrappers_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, WRAPPER_KEY)

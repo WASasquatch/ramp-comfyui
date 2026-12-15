@@ -35,15 +35,16 @@ A step on which every reference has `strength`, `outside_strength` and `binding`
 | --- | --- |
 | comfy-kitchen int8, Sage, Sage 3 | Sage with log-sum-exp if SageAttention is installed, else the indicator form through the chosen attention |
 | PyTorch, flash, xformers, split, sub-quadratic | cuDNN with log-sum-exp, else PyTorch's memory-efficient kernel |
-| sol, spark and unrecognized attention | the chosen attention, corrected by each reference's share; else Sage, else cuDNN |
+| comfy-kitchen sol and spark | Spark-Attn through comfy-kitchen with the conditioning rows exact, on sequences of 12,288 tokens or more; else as unrecognized |
+| unrecognized attention | Sage with log-sum-exp, else cuDNN, else PyTorch's memory-efficient kernel |
 
-sol and spark choose which keys count from the keys they are given, so calls over key subsets do not combine. RAMP runs them over all keys, reads each reference's share from a second call with an indicator in place of V, and moves that share with one short call over each reference's keys. A path that fails once is dropped for the session and the next one runs.
+Sparse attention chooses which keys count, and unless it holds the references exact it reads them loosely, which weakens every strength. So RAMP never runs an anchored step through another node's sparse kernel. Where sparse attention is in use, anchored steps run Spark-Attn through comfy-kitchen with the text and every reference exact and 20% of the other key blocks exact per query block. The anchors ride in that one call as extra head dimensions: query rows carry log strength and anchored key rows carry 1 over the attention scale, so the kernel adds the bias itself. With `sparse` at `fast` the anchors ride as a per-key bias at the kernel's own width, which the kernel takes only with the target rows in the clip's own order, not regrouped by key. Where `share` holds a reference below `1.0`, RAMP instead reads each reference's share from a second call with an indicator in place of V and moves it with one short exact call over each reference's keys. A path that fails once is dropped for the session and the next one runs.
 
 Nodes that patch attention themselves work before or after Apply RAMP:
 
-- **Attention patches** that replace ComfyUI's attention function, such as [ComfyUI-UtilsCollection](https://github.com/silveroxides/ComfyUI-UtilsCollection)'s Unified Attention Patcher (Spark-Attn, SLA, Sol, Flash, Sage) or KJNodes' MiniMax H3 Low VRAM Attention: anchored steps of 12,288 tokens or more run RAMP's Spark-Attn as under block patches, and shorter ones run RAMP's own exact attention. A sparse patch that does not hold the references exact reads them loosely, which weakens every strength. Without comfy-kitchen's Spark-Attn, the long steps run through the patch, corrected as above.
-- **Block patches** that bring their own attention, such as the WAS Node Suite's H3 Sparse Attention: anchored steps run Spark-Attn through comfy-kitchen, with the conditioning rows exact and 20% of the other key blocks exact. Where every target row carries the same strength, the anchors go in as a per-key bias on the exact blocks, one Spark call per attention. Without comfy-kitchen's Spark-Attn, these steps run the model's own attention.
-- **Attention forward patches** that compute attention without ComfyUI's attention function, such as UtilsCollection's Radial, or its Sage with H3 memory optimizations: anchored steps run the model's own attention.
+- **Block patches** that bring their own attention, such as the WAS Node Suite's H3 Sparse Attention or [ComfyUI-UtilsCollection](https://github.com/silveroxides/ComfyUI-UtilsCollection)'s Unified Attention Patcher under Spark-Attn: anchored steps of 12,288 tokens or more run the Spark-Attn above, and shorter ones run RAMP's exact attention. Without comfy-kitchen's Spark-Attn, every anchored step runs RAMP's exact attention.
+- **Attention patches** that replace ComfyUI's attention function and bring no attention to the blocks: anchored steps run RAMP's exact attention.
+- **Attention forward patches** replace the model's attention forward. One that still calls ComfyUI's attention function, such as KJNodes' MiniMax H3 Low VRAM Attention, is kept, and RAMP anchors each call it makes. One that computes attention itself, such as UtilsCollection's Radial, or its Sage with H3 memory optimizations, steps aside: anchored steps run the model's own attention.
 
 RAMP logs the route once. Steps where every reference is at `1.0` keep the patch.
 
@@ -84,7 +85,7 @@ Videos with sound: [`0.00`](docs/videos/kaiju-0.00.mp4), [`0.50`](docs/videos/ka
 | Input | |
 | --- | --- |
 | `reference`, `index` | The reference by its prompt tag: `<Picture 1>`, `<Video 2>`, `<Audio 1>`. |
-| `strength` | `0.0` absent, `1.0` stock, above `1.0` boosted. |
+| `strength` | `0.0` absent, `1.0` stock, above `1.0` boosted, up to `16.0`. |
 | `late_strength` | Strength on the last step; strength moves linearly from `strength` to it over sampling. |
 | `binding` | The prompt link, relative to `strength`. `1.0` follows it, `0.0` cuts the link at any strength. |
 | `body` | `latent` rows, `vision` tokens, or `both`. |
@@ -92,13 +93,14 @@ Videos with sound: [`0.00`](docs/videos/kaiju-0.00.mp4), [`0.50`](docs/videos/ka
 | `outside_strength` | Strength outside the clip window and the mask. |
 | `mask` | Optional. Where in the frame `strength` applies; a batch spreads over the clip. |
 
-**Apply RAMP (H3)** patches the model. Place it between the model loader and the sampler.
+**Apply RAMP (H3)** patches the model, the video transformer or the image one. Place it between the model loader and the sampler.
 
 | Input | |
 | --- | --- |
 | `branches` | `both`, or `positive` to leave the negative pass stock. |
 | `scale` | `share` (RAMP) or `multiplier` (logit bias, equal to repeating tokens). |
 | `full_at` | The share at which a reference reads as fully present. `0.25` for characters, `1.0` for video. |
+| `sparse` | Under sparse attention on long clips. `accurate` carries the anchors as extra head dimensions. `fast` carries them as one key bias: a quarter quicker, strength lands about 20% high. |
 
 The conditioning is built as usual. RAMP changes only the model's attention, and finds each reference in the packed sequence by its tag at every step.
 
@@ -124,6 +126,7 @@ flowchart LR
     guider --> sampler
 ```
 
+**Above `1.0`.** On a 116k-token clip with two picture references, the generated video gives each reference's latent rows 1 to 2% of its attention at `1.0`, and its vision tokens up to 8% in the middle blocks. Strength multiplies those shares. From `1.0` to `8.0` the reference's rendering takes over the frame: line weight, shading, palette and clothing. Past `16.0` motion starts to break. Strength does not choose what the model reads from a reference. A reference the model recognises as a known character keeps that character's usual face at every strength. On the image transformer, describing the reference's eyebrows and inking in the prompt, as MiniMax's [reference prompt guide](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md) asks, brought the eyebrows back at none of three seeds. Adding the face close-up as its own picture brought them back at one seed, at strengths `2.0` to `4.0`, and at none of the other two up to `8.0`.
 **Example.** [example_workflows/ramp_h3_two_references.json](example_workflows/ramp_h3_two_references.json), also listed under this pack in ComfyUI's template browser: two picture references with the second at `0.5` (Fig. 6), grouped by stage, with notes on every input and links to the models.
 
 ## 5. Limitations
@@ -132,9 +135,11 @@ flowchart LR
 - Qwen3-VL encodes causally, so prompt tokens after a reference already carry some of it. Cutting the link removes nearly all of a reference, but not that part.
 - `full_at` is one value per model. A second Apply RAMP merges its references into the first, and its `scale` and `full_at` then apply to all of them, so a picture and a video reference cannot yet use different values.
 - If every path fails, RAMP falls back to a widened-head form that supports `multiplier` only.
-- Under an attention patch or a block patch, anchored steps run RAMP's Spark-Attn at its own settings, not the patch's. Without comfy-kitchen's Spark-Attn, an attention patch runs its own kernel on long anchored steps, at two of its calls plus one short call per reference, and a sparse one weakens the references.
+- Under sparse attention, anchored steps run RAMP's Spark-Attn at its own settings, not the other node's. Measured on H3 at 1344×768 and 362 frames (116k tokens), its output is within 2 to 11% of exact biased attention per head, in line with Spark-Attn's own error, and it applies 103% of the set strength on aggregate. RAMP's exact attention is within 1%. The call is twice as wide as a plain one: a 12-step run at that size took 12:35 anchored against 9:45 at strength `1.0` (RTX 4090).
+- Under UtilsCollection's Spark-Attn at 120k tokens on the same card, an anchored step holds 13.1 GB of temporary VRAM against 9.5 GB unanchored. ComfyUI's dynamic VRAM then keeps 5.7 GB of H3's 20 GB of weights on the card in place of 9.0 GB and streams the rest. The step takes 60 s against 38 s. With `sparse` at `fast` the step takes 45 s and 6.9 GB of weights stay on the card. Its attention error is 9% on average and 38% on the worst head, and it applies about 120% of the set strength. On that clip at `3.0` the reference's ink style and faces held and one shot was framed differently.
+- On Windows, ComfyUI's dynamic VRAM can stall a step once the card is full: the GPU reads 100% at about 100 W for minutes, with a few hundred MB of ComfyUI's memory in shared GPU memory. It happens at strength `1.0` too (4 minutes on that clip) and lasts longer on anchored steps (18 minutes). Starting ComfyUI with `--vram-headroom 1` prevented it in four of four runs. `--reserve-vram` does not.
 - Needs ComfyUI v0.35.0 or newer, the first to share H3's sequence layout with attention patches. Older versions run H3 with the anchors skipped, and RAMP logs it once.
-- Tested on core `MiniMax H3 Reference To Video`. Other packs work if they attach references in core's order; otherwise the vision tokens cannot be located, the node logs it once, and only the latent rows are scaled.
+- Tested on core `MiniMax H3 Reference To Video` with the video transformer and on `MiniMax H3 Image Conditioning` with the image transformer. Other packs work if they attach references in core's order; otherwise the vision tokens cannot be located, the node logs it once, and only the latent rows are scaled.
 
 ## Install
 
